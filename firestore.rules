@@ -1,0 +1,134 @@
+// Cluster vNext — firestore.rules — PATCHED
+// Patches vs Kimi's draft (see ../muse-security-review-kimi-code.md):
+//  - P-operator: isFullMember excludes operator_view; operators never read the ledger.
+//  - P-invite: inviteCode removed from the cluster doc entirely (it was readable by
+//    every member). Invites live only in /invites/{code}, read/write false, resolved
+//    server-side. Rotate on every use.
+//  - P-demo: demoClusters now check membership in /demoClusters, not /clusters.
+//    Kimi's isClusterMember() read /clusters/{id} for demo docs — wrong collection.
+//  - P-presence: lastActiveAt removed from users entirely. Presence does not belong
+//    in a financial app; it was the source of the 607 "Member came online" spam.
+//  - All money collections remain write:false — only Cloud Functions (Admin SDK) write.
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function clusterData(clusterId) {
+      return get(/databases/$(database)/documents/clusters/$(clusterId)).data;
+    }
+
+    function demoClusterData(clusterId) {
+      return get(/databases/$(database)/documents/demoClusters/$(clusterId)).data;
+    }
+
+    // Full member: owner or member, not left, not operator_view.
+    function isFullMember(clusterId) {
+      return isSignedIn()
+        && request.auth.uid in clusterData(clusterId).members
+        && clusterData(clusterId).members[request.auth.uid].leftAt == null
+        && clusterData(clusterId).members[request.auth.uid].role != 'operator_view';
+    }
+
+    function isDemoMember(clusterId) {
+      return isSignedIn()
+        && request.auth.uid in demoClusterData(clusterId).members
+        && demoClusterData(clusterId).members[request.auth.uid].leftAt == null;
+    }
+
+    // ---------- users ----------
+    // No lastActiveAt. No presence. Ever.
+    match /users/{userId} {
+      allow read: if isSignedIn() && request.auth.uid == userId;
+      allow create: if isSignedIn() && request.auth.uid == userId
+        && request.resource.data.keys().hasOnly(
+             ['displayName', 'phoneOrEmail', 'photoUrl', 'createdAt', 'settings', 'upiVpa']);
+      allow update: if isSignedIn() && request.auth.uid == userId
+        && request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['displayName', 'photoUrl', 'upiVpa', 'settings']);
+      allow delete: if false;
+    }
+
+    // ---------- clusters ----------
+    match /clusters/{clusterId} {
+      allow read: if isFullMember(clusterId);
+      allow write: if false;
+
+      match /expenses/{expenseId} {
+        allow read: if isFullMember(clusterId);
+        allow write: if false;
+      }
+      match /settlements/{settlementId} {
+        allow read: if isFullMember(clusterId);
+        allow write: if false;
+      }
+      match /closeouts/{closeoutId} {
+        allow read: if isFullMember(clusterId);
+        allow write: if false;
+      }
+      match /audit/{auditId} {
+        allow read: if isFullMember(clusterId);
+        allow write: if false;
+      }
+      // Per-member closeout consents: a member can read only their own consent.
+      match /closeoutConsents/{consentId} {
+        allow read: if isFullMember(clusterId)
+          && request.auth.uid == resource.data.uid;
+        allow write: if false;
+      }
+      // Reservation docs (H2 double-spend): members read, functions write.
+      match /reservations/{reservationId} {
+        allow read: if isFullMember(clusterId);
+        allow write: if false;
+      }
+    }
+
+    // ---------- invites ----------
+    // Codes are resolved server-side inside joinCluster. Clients never read/write.
+    // Invite codes must be >=128-bit, single-use, rotated after use.
+    match /invites/{code} {
+      allow read: if false;
+      allow write: if false;
+    }
+
+    // ---------- operator aggregate (privacy-scoped read model) ----------
+    // Functions maintain one doc per PG room: ONLY outstanding total,
+    // unsettled-day count, closeout status, occupancy. No expense notes,
+    // no per-expense amounts, no categories, no member breakdown.
+    // Operator sharing is explicit, revocable consent (DPDP): the cluster
+    // must have operatorId set AND the operator must be the one on record.
+    match /operatorRooms/{operatorId}/rooms/{clusterId} {
+      allow read: if isSignedIn()
+        && exists(/databases/$(database)/documents/operators/$(operatorId))
+        && request.auth.uid == get(/databases/$(database)/documents/operators/$(operatorId)).data.uid
+        && clusterData(clusterId).operatorId == operatorId;
+      allow write: if false;
+    }
+
+    match /operators/{operatorId} {
+      allow read: if isSignedIn() && request.auth.uid == resource.data.uid;
+      allow write: if false;
+    }
+
+    // ---------- demo sandbox ----------
+    match /demoClusters/{clusterId} {
+      allow read: if isDemoMember(clusterId);
+      allow write: if false;
+      match /expenses/{expenseId} {
+        allow read: if isDemoMember(clusterId);
+        allow write: if false;
+      }
+      match /settlements/{settlementId} {
+        allow read: if isDemoMember(clusterId);
+        allow write: if false;
+      }
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
